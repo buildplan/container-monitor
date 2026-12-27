@@ -4,7 +4,7 @@ export LC_ALL=C
 set -uo pipefail
 
 
-# --- v0.83.3 ---
+# --- v0.83.4 ---
 # Description:
 # This script monitors Docker containers on the system.
 # It checks container status, resource usage (CPU, Memory, Disk, Network),
@@ -86,8 +86,8 @@ if (( BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4 )); then
 fi
 
 # --- Script & Update Configuration ---
-VERSION="v0.83.3"
-VERSION_DATE="2026-11-21"
+VERSION="v0.83.4"
+VERSION_DATE="2026-12-27"
 SCRIPT_URL="https://github.com/buildplan/container-monitor/raw/refs/heads/main/container-monitor.sh"
 CHECKSUM_URL="${SCRIPT_URL}.sha256" # sha256 hash check
 
@@ -1506,6 +1506,75 @@ get_update_strategy() {
         echo "default"
     fi
 }
+build_tag_filter() {
+    local current_tag="$1"
+    local strategy="$2"
+
+    local prefix_part=""
+    local version_part=""
+    local suffix_part=""
+    local base_re='^([^0-9]*)([0-9]+(\.[0-9]+)*)(.*)$'
+    local seg_re='^(-[0-9]+(\.[0-9]+)*)($|[^a-zA-Z0-9.].*|\.[^0-9].*)$'
+    if [[ "$current_tag" =~ $base_re ]]; then
+        prefix_part="${BASH_REMATCH[1]}"
+        version_part="${BASH_REMATCH[2]}"
+        suffix_part="${BASH_REMATCH[4]}"
+        while [[ "$suffix_part" =~ $seg_re ]]; do
+            version_part+="${BASH_REMATCH[1]}"
+            suffix_part="${BASH_REMATCH[3]}"
+        done
+    fi
+
+    local escaped_prefix; escaped_prefix=$(printf '%s' "$prefix_part" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+    local escaped_suffix; escaped_suffix=$(printf '%s' "$suffix_part" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+    if [ -z "$escaped_prefix" ] || [ "$escaped_prefix" == "v" ]; then
+        escaped_prefix="[v]?"
+    fi
+
+    local version_filter='[0-9]+(\.[0-9]+)*'
+    if [ -n "$version_part" ]; then
+        local version_segments=()
+        IFS='-' read -r -a version_segments <<< "$version_part"
+        local seg_count=${#version_segments[@]}
+        version_filter=""
+        local idx seg seg_filter
+        for idx in "${!version_segments[@]}"; do
+            seg="${version_segments[$idx]}"
+            if [ "$idx" -eq 0 ] && [[ "$strategy" == "major-lock" ]]; then
+                local major_version=""
+                if [[ "$seg" =~ ^([0-9]+) ]]; then
+                    major_version="${BASH_REMATCH[1]}"
+                fi
+                if [ -n "$major_version" ]; then
+                    if [[ "$seg" == *"."* ]] || [ "$seg_count" -eq 1 ]; then
+                        seg_filter="${major_version}\.[0-9]+(\.[0-9]+)*"
+                    else
+                        seg_filter="${major_version}(\.[0-9]+)*"
+                    fi
+                else
+                    seg_filter='[0-9]+(\.[0-9]+)*'
+                fi
+            elif [[ "$strategy" == "semver" ]]; then
+                if [[ "$seg" == *"."* ]] || [ "$seg_count" -eq 1 ]; then
+                    seg_filter='[0-9]+\.[0-9]+(\.[0-9]+)*'
+                else
+                    seg_filter='[0-9]+(\.[0-9]+)*'
+                fi
+            else
+                seg_filter='[0-9]+(\.[0-9]+)*'
+            fi
+
+            if [ -n "$version_filter" ]; then
+                version_filter+="-"
+            fi
+            version_filter+="$seg_filter"
+        done
+    elif [[ "$strategy" == "semver" ]]; then
+        version_filter='[0-9]+\.[0-9]+(\.[0-9]+)*'
+    fi
+
+    echo "^${escaped_prefix}${version_filter}${escaped_suffix}$"
+}
 check_for_updates() {
     local container_name="$1"; local current_image_ref="$2"
     local state_json="$3"
@@ -1639,35 +1708,7 @@ check_for_updates() {
                 update_check_failed=true
             else
                 local tag_filter
-                local prefix_part=""
-                local version_part=""
-                local suffix_part=""
-                if [[ "$current_tag" =~ ^([^0-9]*)([0-9]+(\.[0-9]+)*)(.*)$ ]]; then
-                    prefix_part="${BASH_REMATCH[1]}"
-                    version_part="${BASH_REMATCH[2]}"
-                    suffix_part="${BASH_REMATCH[4]}"
-                fi
-
-                local escaped_prefix; escaped_prefix=$(printf '%s' "$prefix_part" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
-                local escaped_suffix; escaped_suffix=$(printf '%s' "$suffix_part" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
-                if [ -z "$escaped_prefix" ] || [ "$escaped_prefix" == "v" ]; then
-                    escaped_prefix="[v]?"
-                fi
-
-                local version_filter='[0-9\.]+'
-                if [[ "$strategy" == "major-lock" ]]; then
-                    local major_version=""
-                    if [[ "$version_part" =~ ^([0-9]+) ]]; then
-                        major_version="${BASH_REMATCH[1]}"
-                    fi
-                    if [ -n "$major_version" ]; then
-                        version_filter="${major_version}\.[0-9\.]+"
-                    fi
-                elif [[ "$strategy" == "semver" ]]; then
-                    version_filter='[0-9]+\.[0-9]+(\.[0-9]+)*'
-                fi
-
-                tag_filter="^${escaped_prefix}${version_filter}${escaped_suffix}$"
+                tag_filter=$(build_tag_filter "$current_tag" "$strategy")
                 latest_stable_version=$(echo "$skopeo_output" | jq -r '.Tags[]' | grep -E "$tag_filter" | "${sort_cmd[@]}" | tail -n 1)
             fi
             ;;
@@ -2554,7 +2595,8 @@ perform_monitoring() {
         fi
         local current_state_json; current_state_json=$(cat "$STATE_FILE")
         export -f perform_checks_for_container print_message check_container_status check_container_restarts \
-                   check_resource_usage check_disk_space check_network check_for_updates check_logs get_update_strategy
+                   check_resource_usage check_disk_space check_network check_for_updates check_logs get_update_strategy \
+                   build_tag_filter
         export COLOR_RESET COLOR_RED COLOR_GREEN COLOR_YELLOW COLOR_CYAN COLOR_BLUE COLOR_MAGENTA \
                LOG_LINES_TO_CHECK CPU_WARNING_THRESHOLD MEMORY_WARNING_THRESHOLD DISK_SPACE_THRESHOLD \
                NETWORK_ERROR_THRESHOLD UPDATE_CHECK_CACHE_HOURS FORCE_UPDATE_CHECK EXCLUDE_UPDATES_LIST_STR SUMMARY_ONLY_MODE \
