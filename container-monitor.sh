@@ -4,7 +4,7 @@ export LC_ALL=C
 set -uo pipefail
 
 
-# --- v0.83.4 ---
+# --- v0.84.0 ---
 # Description:
 # This script monitors Docker containers on the system.
 # It checks container status, resource usage (CPU, Memory, Disk, Network),
@@ -39,8 +39,10 @@ set -uo pipefail
 #   ./container-monitor.sh --exclude=c1,c2               - Run on all containers, excluding specific ones.
 #   ./container-monitor.sh --summary                       - Run all checks silently and show only the final summary.
 #   ./container-monitor.sh --summary <c1> <c2> ...         - Summary mode for specific containers.
-#   ./container-monitor.sh --logs                          - Show logs for all running containers
 #   ./container-monitor.sh --logs <container> [pattern...] - Show logs for a container, with optional filtering (e.g., logs my-app error warn).
+#   ./container-monitor.sh --logs --issues [container]     - Show captured problem logs from the last check (all or a specific container).
+#   ./container-monitor.sh --logs --issues --clear [name]  - Clear stored problem logs (all or a specific container).
+#   ./container-monitor.sh --logs --check <container>      - Live-test configured error and ignore patterns against recent logs.
 #   ./container-monitor.sh --save-logs <container>         - Save logs for a specific container to a file
 #   ./container-monitor.sh --prune                       - Run Docker's system prune to clean up unused resources.
 #   ./container-monitor.sh --force                       - Bypass cache and force a new check for image updates
@@ -86,8 +88,8 @@ if (( BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4 )); then
 fi
 
 # --- Script & Update Configuration ---
-VERSION="v0.83.4"
-VERSION_DATE="2026-12-27"
+VERSION="v0.84.0"
+VERSION_DATE="2026-12-31"
 SCRIPT_URL="https://github.com/buildplan/container-monitor/raw/refs/heads/main/container-monitor.sh"
 CHECKSUM_URL="${SCRIPT_URL}.sha256" # sha256 hash check
 
@@ -123,10 +125,12 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 export SCRIPT_DIR
 
 STATE_FILE="$SCRIPT_DIR/.monitor_state.json"
+LOG_ISSUES_FILE="$SCRIPT_DIR/.monitor_log_issues.json"
 LOCK_FILE="$SCRIPT_DIR/.monitor_state.lock"
 
 # --- Script Default Configuration Values ---
 _SCRIPT_DEFAULT_LOG_LINES_TO_CHECK=20
+_SCRIPT_DEFAULT_LOG_MAX_ISSUE_LINES=50
 _SCRIPT_DEFAULT_CHECK_FREQUENCY_MINUTES=360
 _SCRIPT_DEFAULT_LOG_FILE="$SCRIPT_DIR/container-monitor.log"
 _SCRIPT_DEFAULT_CPU_WARNING_THRESHOLD=80
@@ -144,6 +148,7 @@ declare -a _SCRIPT_DEFAULT_CONTAINER_NAMES_ARRAY=()
 # --- Initialize Working Configuration ---
 # Initialize variables
 LOG_LINES_TO_CHECK="${LOG_LINES_TO_CHECK:-$_SCRIPT_DEFAULT_LOG_LINES_TO_CHECK}"
+LOG_MAX_ISSUE_LINES="${LOG_MAX_ISSUE_LINES:-$_SCRIPT_DEFAULT_LOG_MAX_ISSUE_LINES}"
 CHECK_FREQUENCY_MINUTES="${CHECK_FREQUENCY_MINUTES:-$_SCRIPT_DEFAULT_CHECK_FREQUENCY_MINUTES}"
 # Pre-load of Log File
 if [ -z "${LOG_FILE:-}" ] && [ -f "$SCRIPT_DIR/config.yml" ]; then
@@ -256,6 +261,11 @@ load_configuration() {
     set_final_config "LOG_MAX_SIZE_MB"               ".general.log_max_size_mb"              "5"
     set_final_config "OS_OVERRIDE"                   ".general.os_override"                  ""
     set_final_config "LOG_CLEAN_PATTERN"             ".logs.log_clean_pattern"               "$_SCRIPT_DEFAULT_LOG_CLEAN_PATTERN"
+    set_final_config "LOG_MAX_ISSUE_LINES"           ".logs.max_issue_lines"                 "$_SCRIPT_DEFAULT_LOG_MAX_ISSUE_LINES"
+    if ! [[ "$LOG_MAX_ISSUE_LINES" =~ ^[1-9][0-9]*$ ]]; then
+        print_message "Invalid logs.max_issue_lines value '$LOG_MAX_ISSUE_LINES'. Using default ($_SCRIPT_DEFAULT_LOG_MAX_ISSUE_LINES)." "WARNING"
+        LOG_MAX_ISSUE_LINES="$_SCRIPT_DEFAULT_LOG_MAX_ISSUE_LINES"
+    fi
     set_final_config "CPU_WARNING_THRESHOLD"         ".thresholds.cpu_warning"               "$_SCRIPT_DEFAULT_CPU_WARNING_THRESHOLD"
     set_final_config "MEMORY_WARNING_THRESHOLD"      ".thresholds.memory_warning"            "$_SCRIPT_DEFAULT_MEMORY_WARNING_THRESHOLD"
     set_final_config "DISK_SPACE_THRESHOLD"          ".thresholds.disk_space"                "$_SCRIPT_DEFAULT_DISK_SPACE_THRESHOLD"
@@ -347,6 +357,9 @@ print_help() {
     printf '  %-64s %s\n' "${COLOR_YELLOW}--pull${COLOR_RESET}" "${COLOR_CYAN}- Interactively pull new images only (no recreation).${COLOR_RESET}"
     printf '  %-64s %s\n' "${COLOR_YELLOW}--summary [container...]${COLOR_RESET}" "${COLOR_CYAN}- Show only the final summary report, hiding individual checks.${COLOR_RESET}"
     printf '  %-64s %s\n' "${COLOR_YELLOW}--logs <container> [pattern...]${COLOR_RESET}" "${COLOR_CYAN}- Show recent logs for a container, with optional text filters.${COLOR_RESET}"
+    printf '  %-64s %s\n' "${COLOR_YELLOW}--logs --issues [container]${COLOR_RESET}" "${COLOR_CYAN}- Show captured problem logs from the last check.${COLOR_RESET}"
+    printf '  %-64s %s\n' "${COLOR_YELLOW}--logs --issues --clear [container]${COLOR_RESET}" "${COLOR_CYAN}- Clear stored problem logs (one container or all).${COLOR_RESET}"
+    printf '  %-64s %s\n' "${COLOR_YELLOW}--logs --check <container>${COLOR_RESET}" "${COLOR_CYAN}- Live-test configured error and ignore patterns against recent logs.${COLOR_RESET}"
     printf '  %-64s %s\n' "${COLOR_YELLOW}--save-logs <container>${COLOR_RESET}" "${COLOR_CYAN}- Save a container's full logs to a timestamped file.${COLOR_RESET}"
     printf '  %-64s %s\n' "${COLOR_YELLOW}--prune${COLOR_RESET}" "${COLOR_CYAN}- Run Docker's system prune command interactively.${COLOR_RESET}"
     printf '  %-64s %s\n' "${COLOR_YELLOW}--check-setup${COLOR_RESET}" "${COLOR_CYAN}- Verify dependencies and script configuration.${COLOR_RESET}"
@@ -370,6 +383,11 @@ print_help() {
     printf '    ./container-monitor.sh --summary nginx myapp\n\n'
     printf '  %bShow logs with filter patterns:%b\n' "$COLOR_YELLOW" "$COLOR_RESET"
     printf '    ./container-monitor.sh --logs myapp error warn\n\n'
+    printf '  %bInspect captured problem logs from the last monitoring run:%b\n' "$COLOR_YELLOW" "$COLOR_RESET"
+    printf '    ./container-monitor.sh --logs --issues\n'
+    printf '    ./container-monitor.sh --logs --issues myapp\n\n'
+    printf '  %bLive-test configured error and ignore patterns on a container:%b\n' "$COLOR_YELLOW" "$COLOR_RESET"
+    printf '    ./container-monitor.sh --logs --check myapp\n\n'
     printf '  %bSkip update checks for local containers via config.yml:%b\n' "$COLOR_YELLOW" "$COLOR_RESET"
     printf '    containers:\n      exclude:\n        updates:\n          - mylocalapp\n          - another-build\n'
 }
@@ -1738,9 +1756,255 @@ check_for_updates() {
         print_message "  ${COLOR_BLUE}Update Check:${COLOR_RESET} Image '$current_image_ref' is up-to-date." "GOOD" >&2; return 0
     fi
 }
+get_matched_log_patterns() {
+    local current_errors="$1"
+    local -a patterns_to_test=()
+    if [ -n "${LOG_ERROR_PATTERNS_STR:-}" ]; then
+        IFS='|' read -r -a patterns_to_test <<< "$LOG_ERROR_PATTERNS_STR"
+    else
+        patterns_to_test=("error" "panic" "fail" "fatal")
+    fi
+    local pat
+    for pat in "${patterns_to_test[@]}"; do
+        if [ -n "$pat" ] && grep -q -i -E -- "$pat" <<< "$current_errors" 2>/dev/null; then
+            printf '%s\n' "$pat"
+        fi
+    done
+}
+highlight_log_lines() {
+    local lines_text="$1"
+    local highlight_regex="$2"
+    if [ -z "$lines_text" ]; then
+        return 0
+    fi
+    local indented
+    indented=$(printf '%s\n' "$lines_text" | sed 's/^/  /')
+    if [ -t 1 ] && [ -n "$highlight_regex" ]; then
+        printf '%s\n' "$indented" | grep -E -i --color=always -- "(${highlight_regex})|$" || printf '%s\n' "$indented"
+    else
+        printf '%s\n' "$indented"
+    fi
+}
+show_stored_log_issues() {
+    local target_container=""
+    if [ "$#" -gt 0 ]; then
+        target_container="$1"
+        shift
+    fi
+    local extra_patterns=("$@")
+
+    if [ ! -f "$LOG_ISSUES_FILE" ] || ! jq -e '(.issues | type) == "object"' "$LOG_ISSUES_FILE" >/dev/null 2>&1; then
+        print_message "No stored problem logs found. Run a monitoring check first to capture any log issues." "GOOD"
+        return 0
+    fi
+
+    local effective_error_display
+    if [ -n "${LOG_ERROR_PATTERNS_STR:-}" ]; then
+        effective_error_display="${LOG_ERROR_PATTERNS_STR//|/ | }"
+    else
+        effective_error_display="error | panic | fail | fatal (default)"
+    fi
+
+    local -a containers_to_show=()
+    if [ -n "$target_container" ]; then
+        if ! jq -e --arg name "$target_container" '.issues[$name] != null' "$LOG_ISSUES_FILE" >/dev/null 2>&1; then
+            print_message "No stored problem logs found for container '$target_container'." "GOOD"
+            return 0
+        fi
+        containers_to_show=("$target_container")
+    else
+        mapfile -t containers_to_show < <(jq -r '.issues | keys[]' "$LOG_ISSUES_FILE" 2>/dev/null)
+        if [ "${#containers_to_show[@]}" -eq 0 ]; then
+            print_message "No stored problem logs found. All checked containers are clear." "GOOD"
+            return 0
+        fi
+    fi
+
+    print_message "=== Stored Problem Logs (${#containers_to_show[@]} container(s)) ===" "INFO"
+    print_message "Active error patterns: ${effective_error_display}" "INFO"
+
+    local cname
+    for cname in "${containers_to_show[@]}"; do
+        local issue_obj detected_at total_matches stored_count truncated matched_patterns_str error_regex ignore_patterns_str lines_text
+        issue_obj=$(jq -c --arg name "$cname" '.issues[$name]' "$LOG_ISSUES_FILE")
+        detected_at=$(jq -r '.detected_at // "unknown"' <<< "$issue_obj")
+        total_matches=$(jq -r '.total_matches // 0' <<< "$issue_obj")
+        stored_count=$(jq -r '.stored_count // (.lines | length // 0)' <<< "$issue_obj")
+        truncated=$(jq -r '.truncated // false' <<< "$issue_obj")
+        matched_patterns_str=$(jq -r '(.matched_patterns // []) | if length > 0 then join(", ") else "unknown" end' <<< "$issue_obj")
+        error_regex=$(jq -r '.error_regex // ""' <<< "$issue_obj")
+        ignore_patterns_str=$(jq -r '(.ignore_patterns // []) | if length > 0 then join(", ") else "(none)" end' <<< "$issue_obj")
+        lines_text=$(jq -r '(.lines // []) | .[]' <<< "$issue_obj")
+
+        local count_display
+        if [ "$truncated" = "true" ]; then
+            count_display="${stored_count} shown (of ${total_matches} total matches)"
+        else
+            count_display="${total_matches}"
+        fi
+
+        echo "-------------------------------------------------------------------------"
+        print_message "Container: ${cname}" "WARNING"
+        print_message "  Detected at:      ${detected_at}" "INFO"
+        print_message "  Matched patterns: ${matched_patterns_str}" "INFO"
+        print_message "  Matched lines:    ${count_display}" "INFO"
+        print_message "  Ignore patterns:  ${ignore_patterns_str}" "INFO"
+
+        local highlight_regex="$error_regex"
+        if [ -z "$highlight_regex" ]; then
+            highlight_regex="${LOG_ERROR_PATTERNS_STR:-error|panic|fail|fatal}"
+        fi
+
+        if [ "${#extra_patterns[@]}" -gt 0 ]; then
+            local egrep_pattern
+            egrep_pattern=$(IFS='|'; echo "${extra_patterns[*]}")
+            local filter_list
+            filter_list=$(printf "'%s' " "${extra_patterns[@]}")
+            print_message "  Filtered by:      ${filter_list}" "INFO"
+            lines_text=$(printf '%s\n' "$lines_text" | grep -E -i -- "$egrep_pattern" || true)
+            highlight_regex="$egrep_pattern"
+        fi
+
+        if [ -n "$lines_text" ]; then
+            echo ""
+            highlight_log_lines "$lines_text" "$highlight_regex"
+        else
+            print_message "  (No stored lines match the filter.)" "INFO"
+        fi
+    done
+
+    echo "-------------------------------------------------------------------------"
+    print_message "Tip: Add false positives under 'logs.ignore_patterns.<container>' in config.yml, or run '--logs --issues --clear [container]'." "INFO"
+}
+clear_stored_log_issues() {
+    local target_container="${1:-}"
+    if [ ! -f "$LOG_ISSUES_FILE" ] || ! jq -e '(.issues | type) == "object"' "$LOG_ISSUES_FILE" >/dev/null 2>&1; then
+        print_message "No stored problem logs to clear." "INFO"
+        return 0
+    fi
+
+    local tmp_file="${LOG_ISSUES_FILE}.tmp.$$"
+    if [ -z "$target_container" ]; then
+        if printf '%s\n' '{"issues": {}}' > "$tmp_file" && mv "$tmp_file" "$LOG_ISSUES_FILE"; then
+            print_message "Cleared all stored problem logs." "GOOD"
+        else
+            rm -f "$tmp_file"
+            print_message "Failed to clear stored problem logs file '$LOG_ISSUES_FILE'." "DANGER"
+            return 1
+        fi
+    else
+        if ! jq -e --arg name "$target_container" '.issues[$name] != null' "$LOG_ISSUES_FILE" >/dev/null 2>&1; then
+            print_message "No stored problem logs found for '$target_container'." "INFO"
+            return 0
+        fi
+        if jq --arg name "$target_container" 'del(.issues[$name])' "$LOG_ISSUES_FILE" > "$tmp_file" && mv "$tmp_file" "$LOG_ISSUES_FILE"; then
+            print_message "Cleared stored problem logs for '$target_container'." "GOOD"
+        else
+            rm -f "$tmp_file"
+            print_message "Failed to clear stored problem logs for '$target_container'." "DANGER"
+            return 1
+        fi
+    fi
+}
+live_check_container_logs() {
+    local container_name="$1"
+    local docker_logs_cmd=("docker" "logs" "--timestamps" "--tail" "$LOG_LINES_TO_CHECK" "$container_name")
+    local raw_logs cli_stderr
+    local tmp_err
+    tmp_err=$(mktemp)
+    raw_logs=$("${docker_logs_cmd[@]}" 2> "$tmp_err" | tr -d '\0')
+    local docker_exit_code=${PIPESTATUS[0]}
+    cli_stderr=$(tr -d '\0' < "$tmp_err")
+    rm -f "$tmp_err"
+
+    if [ "$docker_exit_code" -ne 0 ]; then
+        print_message "Failed to fetch logs for '$container_name' (exit code ${docker_exit_code})." "DANGER"
+        if [ -n "$cli_stderr" ]; then
+            printf '%s\n' "$cli_stderr" >&2
+        fi
+        return 1
+    fi
+
+    if [ -n "$cli_stderr" ]; then
+        if [ -n "$raw_logs" ]; then
+            raw_logs="$raw_logs"$'\n'"$cli_stderr"
+        else
+            raw_logs="$cli_stderr"
+        fi
+    fi
+
+    local error_regex pattern_source
+    if [ -n "${LOG_ERROR_PATTERNS_STR:-}" ]; then
+        error_regex="$LOG_ERROR_PATTERNS_STR"
+        pattern_source="from config.yml"
+    else
+        error_regex="error|panic|fail|fatal"
+        pattern_source="built-in defaults"
+    fi
+
+    local -a ignore_patterns=()
+    if [ -f "$SCRIPT_DIR/config.yml" ]; then
+        mapfile -t ignore_patterns < <(yq e ".logs.ignore_patterns.\"$container_name\"[]" "$SCRIPT_DIR/config.yml" 2>/dev/null | sed '/^$/d')
+    fi
+
+    local raw_matches="" flagged_lines=""
+    local raw_count=0 flagged_count=0 ignored_count=0
+    if [ -n "$raw_logs" ]; then
+        raw_matches=$(printf '%s\n' "$raw_logs" | grep -i -E -- "$error_regex" || true)
+        raw_matches=$(printf '%s\n' "$raw_matches" | sed '/^[[:space:]]*$/d')
+        if [ -n "$raw_matches" ]; then
+            raw_count=$(printf '%s\n' "$raw_matches" | wc -l | tr -d ' ')
+            if [ "${#ignore_patterns[@]}" -gt 0 ]; then
+                local ignore_regex
+                ignore_regex=$(printf '%s|' "${ignore_patterns[@]}")
+                ignore_regex="${ignore_regex%|}"
+                if [ -n "$ignore_regex" ]; then
+                    flagged_lines=$(printf '%s\n' "$raw_matches" | grep -v -i -E -- "$ignore_regex" || true)
+                    flagged_lines=$(printf '%s\n' "$flagged_lines" | sed '/^[[:space:]]*$/d')
+                else
+                    flagged_lines="$raw_matches"
+                fi
+            else
+                flagged_lines="$raw_matches"
+            fi
+            if [ -n "$flagged_lines" ]; then
+                flagged_count=$(printf '%s\n' "$flagged_lines" | wc -l | tr -d ' ')
+            fi
+            ignored_count=$((raw_count - flagged_count))
+        fi
+    fi
+
+    local ignore_display="(none)"
+    if [ "${#ignore_patterns[@]}" -gt 0 ]; then
+        ignore_display=$(printf '%s, ' "${ignore_patterns[@]}")
+        ignore_display="${ignore_display%, }"
+    fi
+
+    print_message "--- Live Log Pattern Check for '${container_name}' (last ${LOG_LINES_TO_CHECK} lines) ---" "INFO"
+    print_message "Active error patterns: ${error_regex//|/ | } (${pattern_source})" "INFO"
+    print_message "Container ignore rules: ${ignore_display}" "INFO"
+    print_message "Raw pattern matches: ${raw_count} line(s)" "INFO"
+    print_message "Filtered by ignores: ${ignored_count} line(s)" "INFO"
+
+    if [ "$flagged_count" -gt 0 ]; then
+        local -a matched_patterns_arr=()
+        mapfile -t matched_patterns_arr < <(get_matched_log_patterns "$flagged_lines")
+        local matched_display="unknown"
+        if [ "${#matched_patterns_arr[@]}" -gt 0 ]; then
+            matched_display=$(printf '%s, ' "${matched_patterns_arr[@]}")
+            matched_display="${matched_display%, }"
+        fi
+        print_message "Flagged log lines: ${flagged_count} line(s) (matched: ${matched_display})" "WARNING"
+        echo ""
+        highlight_log_lines "$flagged_lines" "$error_regex"
+    else
+        print_message "Flagged log lines: 0 — no issues detected with current patterns." "GOOD"
+    fi
+}
 check_logs() {
     local container_name="$1"
     local state_json="$2"
+    local issue_output_file="${3:-}"
     local saved_state_obj; saved_state_obj=$(jq -r --arg name "$container_name" '.logs[$name] // "{}"' <<< "$state_json")
     local last_timestamp; last_timestamp=$(jq -r '.last_timestamp // ""' <<< "$saved_state_obj")
     local saved_hash; saved_hash=$(jq -r '.last_hash // ""' <<< "$saved_state_obj")
@@ -1778,16 +2042,20 @@ check_logs() {
         echo "$saved_state_obj" && return 0
     fi
     local error_regex="${LOG_ERROR_PATTERNS_STR:-error|panic|fail|fatal}"
-    local current_errors; current_errors=$(echo "$logs_to_process" | grep -i -E "$error_regex")
+    local current_errors; current_errors=$(printf '%s\n' "$logs_to_process" | grep -i -E -- "$error_regex" || true)
+    current_errors=$(printf '%s\n' "$current_errors" | sed '/^[[:space:]]*$/d')
 
-	# Filter out ignored patterns for this specific container
+    # Filter out ignored patterns for this specific container
+    local -a ignore_patterns=()
     if [ -n "$current_errors" ] && [ -f "$SCRIPT_DIR/config.yml" ]; then
-        local ignore_patterns=()
-        mapfile -t ignore_patterns < <(yq e ".logs.ignore_patterns.\"$container_name\"[]" "$SCRIPT_DIR/config.yml" 2>/dev/null)
+        mapfile -t ignore_patterns < <(yq e ".logs.ignore_patterns.\"$container_name\"[]" "$SCRIPT_DIR/config.yml" 2>/dev/null | sed '/^$/d')
         if [ ${#ignore_patterns[@]} -gt 0 ]; then
             local ignore_regex; ignore_regex=$(printf "%s|" "${ignore_patterns[@]}")
             ignore_regex="${ignore_regex%|}"
-            current_errors=$(echo "$current_errors" | grep -v -i -E "$ignore_regex")
+            if [ -n "$ignore_regex" ]; then
+                current_errors=$(printf '%s\n' "$current_errors" | grep -v -i -E -- "$ignore_regex" || true)
+                current_errors=$(printf '%s\n' "$current_errors" | sed '/^[[:space:]]*$/d')
+            fi
         fi
     fi
 
@@ -1810,7 +2078,62 @@ check_logs() {
     jq -n --arg hash "$new_hash" --arg ts "$new_last_timestamp" \
       '{last_hash: $hash, last_timestamp: $ts}'
     if [[ -n "$new_hash" && "$new_hash" != "$saved_hash" ]]; then
-        print_message "  ${COLOR_BLUE}Log Check:${COLOR_RESET} New error patterns found." "WARNING" >&2
+        local total_matches
+        total_matches=$(printf '%s\n' "$current_errors" | wc -l | tr -d ' ')
+        local -a matched_patterns_arr=()
+        mapfile -t matched_patterns_arr < <(get_matched_log_patterns "$current_errors")
+        local match_word="matches"
+        if [ "$total_matches" -eq 1 ]; then
+            match_word="match"
+        fi
+        local patterns_clause=""
+        if [ "${#matched_patterns_arr[@]}" -gt 0 ]; then
+            local patterns_summary
+            patterns_summary=$(printf '%s, ' "${matched_patterns_arr[@]}")
+            patterns_summary="${patterns_summary%, }"
+            patterns_clause="; patterns: ${patterns_summary}"
+        fi
+        print_message "  ${COLOR_BLUE}Log Check:${COLOR_RESET} New error patterns found (${total_matches} ${match_word}${patterns_clause}). Run '--logs --issues ${container_name}' to inspect." "WARNING" >&2
+
+        if [ -n "$issue_output_file" ]; then
+            local max_lines="${LOG_MAX_ISSUE_LINES:-50}"
+            if ! [[ "$max_lines" =~ ^[1-9][0-9]*$ ]]; then
+                max_lines=50
+            fi
+            local stored_lines
+            stored_lines=$(printf '%s\n' "$current_errors" | tail -n "$max_lines" | tr -d '\0\r' | awk '{ if (length($0) > 500) print substr($0, 1, 500) "... [truncated]"; else print $0 }')
+            local stored_count
+            stored_count=$(printf '%s\n' "$stored_lines" | wc -l | tr -d ' ')
+            local is_truncated="false"
+            if [ "$total_matches" -gt "$max_lines" ]; then
+                is_truncated="true"
+            fi
+            local detected_at
+            detected_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+            local lines_json matched_patterns_json ignore_patterns_json
+            lines_json=$(printf '%s\n' "$stored_lines" | jq -R . | jq -s . 2>/dev/null) || lines_json='[]'
+            if [ "${#matched_patterns_arr[@]}" -gt 0 ]; then
+                matched_patterns_json=$(printf '%s\n' "${matched_patterns_arr[@]}" | jq -R . | jq -s . 2>/dev/null) || matched_patterns_json='[]'
+            else
+                matched_patterns_json='[]'
+            fi
+            if [ "${#ignore_patterns[@]}" -gt 0 ]; then
+                ignore_patterns_json=$(printf '%s\n' "${ignore_patterns[@]}" | jq -R . | jq -s . 2>/dev/null) || ignore_patterns_json='[]'
+            else
+                ignore_patterns_json='[]'
+            fi
+            jq -n \
+                --arg detected_at "$detected_at" \
+                --argjson total_matches "$total_matches" \
+                --argjson stored_count "$stored_count" \
+                --argjson truncated "$is_truncated" \
+                --argjson matched_patterns "$matched_patterns_json" \
+                --arg error_regex "$error_regex" \
+                --argjson ignore_patterns "$ignore_patterns_json" \
+                --argjson lines "$lines_json" \
+                '{detected_at: $detected_at, total_matches: $total_matches, stored_count: $stored_count, truncated: $truncated, matched_patterns: $matched_patterns, error_regex: $error_regex, ignore_patterns: $ignore_patterns, lines: $lines}' \
+                > "$issue_output_file" 2>/dev/null || rm -f "$issue_output_file"
+        fi
         return 1
     else
         print_message "  ${COLOR_BLUE}Log Check:${COLOR_RESET} Processed new logs, no new error patterns." "GOOD" >&2
@@ -2130,6 +2453,7 @@ print_summary() {
         print_message "$health_message" "SUMMARY"
     fi
     if [ ${#unique_containers[@]} -gt 0 ]; then
+        local has_log_issues=false
         print_message "------------------- Summary of Container Issues Found --------------------" "SUMMARY"
         print_message "The following containers have warnings or errors:" "SUMMARY"
         for container_name_summary in "${unique_containers[@]}"; do
@@ -2145,7 +2469,8 @@ print_summary() {
                     Restarts*)
                         issue_prefix="🔥" ;;
                     Logs*)
-                        issue_prefix="📜" ;;
+                        issue_prefix="📜"
+                        has_log_issues=true ;;
                     Update*)
                         issue_prefix="🔄"
                         local main_msg notes_url
@@ -2173,6 +2498,9 @@ print_summary() {
                 fi
             done
         done
+        if [ "$has_log_issues" = true ]; then
+            print_message "  Tip: Run './container-monitor.sh --logs --issues [container]' to inspect flagged log lines." "SUMMARY"
+        fi
     else
         print_message "------------------- Summary of Container Issues Found --------------------" "SUMMARY"
         if [ "$total_containers_checked" -gt 0 ]; then
@@ -2230,7 +2558,7 @@ perform_checks_for_container() {
           '{key: $key, image_ref: $img_ref, data: {message: $msg, exit_code: $code, timestamp: (now | floor)}}' > "$results_dir/$container_actual_name.update_cache"
     fi
     local new_log_state_json
-    if ! new_log_state_json=$(check_logs "$container_actual_name" "$state_json_string"); then
+    if ! new_log_state_json=$(check_logs "$container_actual_name" "$state_json_string" "$results_dir/$container_actual_name.log_issue"); then
         issue_tags+=("Logs")
     fi
     echo "$new_log_state_json" > "$results_dir/$container_actual_name.log_state"
@@ -2343,6 +2671,9 @@ main() {
     local ACTION="monitor" # Default action
     local LOG_TARGET=""
     declare -a LOG_PATTERNS=()
+    local LOG_ISSUES_MODE=false
+    local LOG_CLEAR_MODE=false
+    local LOG_CHECK_MODE=false
     local run_update_check=true
     local force_update_check=false
 
@@ -2403,17 +2734,54 @@ main() {
                 if [[ "$ACTION" != "monitor" ]]; then print_message "Error: Cannot combine actions like --logs and --update." "DANGER"; return 1; fi
                 ACTION="logs"
                 shift
-                if [ "$#" -eq 0 ] || [[ "$1" == --* ]]; then
-                    print_message "Error: The --logs flag requires a container name." "DANGER"
-                    print_message "Example Usage: $0 --logs my-container error" "INFO"
+                while [ "$#" -gt 0 ]; do
+                    case "$1" in
+                        --issues)
+                            LOG_ISSUES_MODE=true
+                            shift
+                            ;;
+                        --clear)
+                            LOG_CLEAR_MODE=true
+                            shift
+                            ;;
+                        --check)
+                            LOG_CHECK_MODE=true
+                            shift
+                            ;;
+                        -*)
+                            break
+                            ;;
+                        *)
+                            if [ -z "$LOG_TARGET" ]; then
+                                LOG_TARGET="$1"
+                            else
+                                LOG_PATTERNS+=("$1")
+                            fi
+                            shift
+                            ;;
+                    esac
+                done
+                if [[ "$LOG_ISSUES_MODE" == true && "$LOG_CHECK_MODE" == true ]]; then
+                    print_message "Error: Cannot combine --issues and --check." "DANGER"
                     return 1
                 fi
-                LOG_TARGET="$1"
-                shift
-                while [[ "$#" -gt 0 && ! "$1" =~ ^-- ]]; do
-                    LOG_PATTERNS+=("$1")
-                    shift
-                done
+                if [[ "$LOG_CLEAR_MODE" == true && "$LOG_ISSUES_MODE" != true ]]; then
+                    print_message "Error: --clear requires --issues." "DANGER"
+                    print_message "Example Usage: $0 --logs --issues --clear [container]" "INFO"
+                    return 1
+                fi
+                if [[ "$LOG_CHECK_MODE" == true && -z "$LOG_TARGET" ]]; then
+                    print_message "Error: --logs --check requires a container name." "DANGER"
+                    print_message "Example Usage: $0 --logs --check my-container" "INFO"
+                    return 1
+                fi
+                if [[ "$LOG_ISSUES_MODE" == false && "$LOG_CHECK_MODE" == false && -z "$LOG_TARGET" ]]; then
+                    print_message "Error: The --logs flag requires a container name, --issues, or --check." "DANGER"
+                    print_message "Example Usage: $0 --logs my-container error" "INFO"
+                    print_message "               $0 --logs --issues [container]" "INFO"
+                    print_message "               $0 --logs --check my-container" "INFO"
+                    return 1
+                fi
                 ;;
             --save-logs)
                  if [[ "$ACTION" != "monitor" ]]; then print_message "Error: Cannot combine actions like --save-logs and --update." "DANGER"; return 1; fi
@@ -2483,14 +2851,20 @@ main() {
             run_interactive_update_mode
             ;;
         "logs")
-            if [ ${#LOG_PATTERNS[@]} -eq 0 ]; then
+            if [[ "$LOG_ISSUES_MODE" == true && "$LOG_CLEAR_MODE" == true ]]; then
+                clear_stored_log_issues "$LOG_TARGET"
+            elif [[ "$LOG_ISSUES_MODE" == true ]]; then
+                show_stored_log_issues "$LOG_TARGET" ${LOG_PATTERNS[@]+"${LOG_PATTERNS[@]}"}
+            elif [[ "$LOG_CHECK_MODE" == true ]]; then
+                live_check_container_logs "$LOG_TARGET"
+            elif [ ${#LOG_PATTERNS[@]} -eq 0 ]; then
                 print_message "--- Showing all recent logs for '$LOG_TARGET' ---" "INFO"
                 docker logs --tail "$LOG_LINES_TO_CHECK" "$LOG_TARGET"
             else
                 local egrep_pattern; egrep_pattern=$(IFS='|'; echo "${LOG_PATTERNS[*]}")
                 local filter_list; filter_list=$(printf "'%s' " "${LOG_PATTERNS[@]}")
                 print_message "--- Filtering logs for '$LOG_TARGET' with patterns: ${filter_list}---" "INFO"
-                docker logs --tail "$LOG_LINES_TO_CHECK" "$LOG_TARGET" 2>&1 | grep -E -i --color=auto "$egrep_pattern"
+                docker logs --tail "$LOG_LINES_TO_CHECK" "$LOG_TARGET" 2>&1 | grep -E -i --color=auto -- "$egrep_pattern"
             fi
             ;;
         "save-logs")
@@ -2595,10 +2969,10 @@ perform_monitoring() {
         fi
         local current_state_json; current_state_json=$(cat "$STATE_FILE")
         export -f perform_checks_for_container print_message check_container_status check_container_restarts \
-                   check_resource_usage check_disk_space check_network check_for_updates check_logs get_update_strategy \
+                   check_resource_usage check_disk_space check_network check_for_updates check_logs get_matched_log_patterns get_update_strategy \
                    build_tag_filter
         export COLOR_RESET COLOR_RED COLOR_GREEN COLOR_YELLOW COLOR_CYAN COLOR_BLUE COLOR_MAGENTA \
-               LOG_LINES_TO_CHECK CPU_WARNING_THRESHOLD MEMORY_WARNING_THRESHOLD DISK_SPACE_THRESHOLD \
+               LOG_LINES_TO_CHECK LOG_MAX_ISSUE_LINES CPU_WARNING_THRESHOLD MEMORY_WARNING_THRESHOLD DISK_SPACE_THRESHOLD \
                NETWORK_ERROR_THRESHOLD UPDATE_CHECK_CACHE_HOURS FORCE_UPDATE_CHECK EXCLUDE_UPDATES_LIST_STR SUMMARY_ONLY_MODE \
                LOG_CLEAN_PATTERN LOG_ERROR_PATTERNS_STR DOCKER_USERNAME DOCKER_PASSWORD DOCKER_CONFIG_PATH
         if [ "$SUMMARY_ONLY_MODE" = false ]; then
@@ -2819,6 +3193,29 @@ ${fail_details}"
             .logs = (.logs | with_entries(select(.key as $k | $valid_names | index($k))))
         ' <<< "$new_state_json")
         echo "$new_state_json" > "${STATE_FILE}.tmp" && mv "${STATE_FILE}.tmp" "$STATE_FILE"
+
+        local log_issues_json
+        if [ -f "$LOG_ISSUES_FILE" ] && jq -e '(.issues | type) == "object"' "$LOG_ISSUES_FILE" >/dev/null 2>&1; then
+            log_issues_json=$(cat "$LOG_ISSUES_FILE")
+        else
+            log_issues_json='{"issues": {}}'
+        fi
+        for log_state_file in "$results_dir"/*.log_state; do
+            if [ -f "$log_state_file" ]; then
+                local container_name; container_name=$(basename "$log_state_file" .log_state)
+                local log_issue_file="$results_dir/$container_name.log_issue"
+                if [ -f "$log_issue_file" ] && jq -e . "$log_issue_file" >/dev/null 2>&1; then
+                    local log_issue_obj; log_issue_obj=$(cat "$log_issue_file")
+                    log_issues_json=$(jq --arg name "$container_name" --argjson val "$log_issue_obj" '.issues[$name] = $val' <<< "$log_issues_json")
+                else
+                    log_issues_json=$(jq --arg name "$container_name" 'del(.issues[$name])' <<< "$log_issues_json")
+                fi
+            fi
+        done
+        log_issues_json=$(jq --argjson valid_names "$all_system_containers_json" '
+            .issues = ((.issues // {}) | with_entries(select(.key as $k | $valid_names | index($k))))
+        ' <<< "$log_issues_json")
+        echo "$log_issues_json" > "${LOG_ISSUES_FILE}.tmp" && mv "${LOG_ISSUES_FILE}.tmp" "$LOG_ISSUES_FILE"
         if [ -d "$lock_dir" ]; then
             rm -rf "$lock_dir"
         fi
