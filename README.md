@@ -111,6 +111,8 @@ logs:
     - "Exception"
     - "SEVERE"
     - "Traceback"
+  # Maximum matching error lines stored per container for '--logs --issues'
+  max_issue_lines: 50
 
   # Ignore specific log patterns
   ignore_patterns:
@@ -195,6 +197,7 @@ You can override any setting from the YAML file by exporting an environment vari
 | `general.update_check_cache_hours` | `UPDATE_CHECK_CACHE_HOURS` | `6` | How long to cache image update results. |
 | `general.lock_timeout_seconds` | `LOCK_TIMEOUT_SECONDS` | `10` | Seconds to wait for a lock file before exiting. |
 | `logs.log_clean_pattern` | `LOG_CLEAN_PATTERN` | `^[^ ]+[[:space:]]+` | Regex to strip variable data from logs before hashing. |
+| `logs.max_issue_lines` | `LOG_MAX_ISSUE_LINES` | `50` | Maximum number of matching error log lines stored per container for `--logs --issues`. |
 | `logs.ignore_patterns` | `N/A` | `(empty)` | Map of container names to a list of regex patterns to ignore in their specific logs. |
 | `general.healthchecks_job_url` | `HEALTHCHECKS_JOB_URL` | `(empty)` | The full URL for a Healthchecks.io job (e.g., `https://hc-ping.com/UUID-HERE`). |
 | `general.healthchecks_fail_on` | `HEALTHCHECKS_FAIL_ON` | `(empty)` | Comma-separated list of issues to trigger a `/fail` ping (e.g., `Status,Restarts`). If empty, pings success even if issues are found. |
@@ -260,6 +263,13 @@ The script offers several modes of operation via command-line flags.
   `./container-monitor.sh --prune`
 - **View Logs**: View recent logs for a container, with optional keyword filtering.
   `./container-monitor.sh --logs portainer error critical`
+- **Inspect Captured Problem Logs**: View the exact matching log lines and patterns captured during the last monitoring run (all containers or a specific container), with optional keyword filtering.
+  `./container-monitor.sh --logs --issues`
+  `./container-monitor.sh --logs --issues portainer`
+- **Clear Stored Problem Logs**: Clear stored problem logs for one container or all containers (they are also cleared automatically when a subsequent run sees no new error patterns).
+  `./container-monitor.sh --logs --issues --clear [container]`
+- **Live-Test Log Patterns**: Check a container's recent logs against your active `error_patterns` and `ignore_patterns` without modifying state files.
+  `./container-monitor.sh --logs --check portainer`
 
 -----
 
@@ -479,10 +489,11 @@ All script output, including detailed checks from non-summary runs, is logged to
 
 ## State and Caching
 
-To support stateful restart alerts and update caching, the script creates a file named `.monitor_state.json` in the same directory.
+To support stateful restart alerts, update caching, and problem log inspection, the script maintains two JSON files in the same directory:
 
-- **Purpose**: This file stores the last known restart count for each container and the cached results of image update checks.
-- **Management**: You should not need to edit this file. If you want to reset the script's memory of all restarts and clear the update cache, you can safely delete this file; it will be recreated on the next run.
+- **`.monitor_state.json`**: Stores the last known restart count for each container, cached image update check results, and log check cursors/hashes.
+- **`.monitor_log_issues.json`**: Stores the exact matching log lines, matched pattern names, and counts captured whenever a monitoring run flags a container's logs (capped by `logs.max_issue_lines`). Entries are automatically cleared on any subsequent run where that container has no new error patterns, and pruned when containers are removed.
+- **Management**: You should not need to edit these files. You can clear stored problem logs anytime with `./container-monitor.sh --logs --issues --clear [container]`, or safely delete either file to reset its state (it will be recreated on the next run).
 
 ## Troubleshooting
 

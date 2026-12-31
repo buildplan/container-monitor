@@ -22,6 +22,8 @@ logs:
   # Optional regex to strip variable data from logs before hashing.
   # This default handles Docker's --timestamps format. You can adapt it for other log drivers.
   log_clean_pattern: '^[^ ]+[[:space:]]+'
+  # Maximum number of matching error log lines stored per container for '--logs --issues'
+  max_issue_lines: 50
 
   ignore_patterns:
     my-pgdb:
